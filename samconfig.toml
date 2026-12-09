@@ -1,0 +1,13 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "saferecess"
+resolve_s3 = true
+s3_prefix = "saferecess"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "AlertEmail=\"eyraforyou@gmail.com\" AllowedOrigin=\"*\""
+image_repositories = []
+
+[default.global.parameters]
+region = "ap-southeast-2"
