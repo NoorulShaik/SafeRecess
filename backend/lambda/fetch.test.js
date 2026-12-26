@@ -237,6 +237,28 @@ describe('processStation', () => {
     expect(school.current_level).toBe(2); // New level
   });
 
+  it('publishes one worsening alert per affected school', async () => {
+    process.env.SCHOOL_ALERTS_TOPIC_ARN = 'arn:aws:sns:us-east-1:123456789012:SchoolAlertsTopic';
+    store.seed([
+      { school_id: 'mundka-a', station_id: 10708, is_demo_school: false, current_level: 0, source_timestamp: null, display_name: 'Sample School Mundka A' },
+      { school_id: 'mundka-b', station_id: 10708, is_demo_school: false, current_level: 1, source_timestamp: null, display_name: 'Sample School Mundka B' },
+    ]);
+
+    global.fetch.mockResolvedValueOnce({
+      json: async () => freshFeed(mundkaFeed),
+    });
+
+    const publish = vi.fn().mockResolvedValue({ MessageId: 'test-message-id' });
+    await processStation(10708, 'test-token', store, { publish });
+
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(publish.mock.calls[0][0].TopicArn).toBe(process.env.SCHOOL_ALERTS_TOPIC_ARN);
+    expect(publish.mock.calls[0][0].MessageAttributes.school_id.StringValue).toBe('mundka-a');
+    expect(publish.mock.calls[1][0].MessageAttributes.school_id.StringValue).toBe('mundka-b');
+    expect(store.alerts).toHaveLength(2);
+    expect(store.alerts.every(alert => alert.status === 'accepted by SNS')).toBe(true);
+  });
+
   it('handles missing pollutant gracefully', async () => {
     store.seed([
       { school_id: 'test-1', station_id: 12345, is_demo_school: false, source_timestamp: null },

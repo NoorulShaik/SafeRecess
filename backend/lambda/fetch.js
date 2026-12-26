@@ -186,6 +186,8 @@
 // export { CATEGORY_LABELS };
 import store from './store.js';
 import { convertToLevel } from './convert.js';
+import { processFeed } from './parse.js';
+import { sendAlert } from './alerts.js';
 
 const WAQI_BASE_URL = 'https://api.waqi.info';
 export const CATEGORY_LABELS = { 0: 'Good / Satisfactory', 1: 'Moderate', 2: 'Poor', 3: 'Very Poor / Severe' };
@@ -198,7 +200,8 @@ export async function fetchStation(stationId, token) {
   return response.json();
 }
 
-export async function processStation(stationId, token, storeImpl = store) {
+export async function processStation(stationId, token, storeImpl = store, options = {}) {
+  const { publish } = options;
   let feedResponse;
   try {
     feedResponse = await fetchStation(stationId, token);
@@ -210,7 +213,7 @@ export async function processStation(stationId, token, storeImpl = store) {
   const stationSchools = allSchools.filter(s => s.station_id === stationId && !s.is_demo_school);
   
   if (stationSchools.length === 0) {
-    return { stationId, success: true, schoolsUpdated: 0, reason: 'No schools' };
+    return { stationId, success: true, schoolsUpdated: 0, reason: 'No schools for station' };
   }
 
   if (feedResponse.status !== 'ok' || !feedResponse.data) {
@@ -218,19 +221,25 @@ export async function processStation(stationId, token, storeImpl = store) {
   }
 
   const data = feedResponse.data;
-  const parsed = {
-    timestamp: data.time?.iso,
-    pm25Subindex: data.iaqi?.pm25?.v ?? null,
-    pm10Subindex: data.iaqi?.pm10?.v ?? null,
-    attributions: data.attributions || []
-  };
+  const storedTimestamp = stationSchools[0].source_timestamp;
+  const feedResult = processFeed(feedResponse, storedTimestamp, new Date());
 
+  if (!feedResult.success) {
+    const reason = feedResult.reason.includes('timestamp')
+      ? 'Reading timestamp not newer'
+      : feedResult.reason.includes('stale')
+        ? 'Reading is stale'
+        : feedResult.reason;
+    return { stationId, success: true, schoolsUpdated: 0, reason };
+  }
+
+  const parsed = feedResult.parsed;
   const conversion = convertToLevel(parsed.pm25Subindex, parsed.pm10Subindex);
   const now = new Date();
 
   const updateData = {
-    pm25Subindex: parsed.pm25Subindex ?? null,
-    pm10Subindex: parsed.pm10Subindex ?? null,
+    pm25Subindex: parsed.pm25Subindex,
+    pm10Subindex: parsed.pm10Subindex,
     pm25_subindex: conversion.est_pm25 !== null ? Math.round(conversion.est_pm25 * 10) / 10 : null,
     pm10_subindex: conversion.est_pm10 !== null ? Math.round(conversion.est_pm10 * 10) / 10 : null,
     est_pm25: conversion.est_pm25,
@@ -245,7 +254,40 @@ export async function processStation(stationId, token, storeImpl = store) {
   };
 
   for (const school of stationSchools) {
-    await storeImpl.updateSchoolReading(school.school_id, { ...updateData, prev_level: school.current_level });
+    const previousLevel = school.current_level ?? null;
+    await storeImpl.updateSchoolReading(school.school_id, { ...updateData, prev_level: previousLevel });
+
+    if (process.env.SCHOOL_ALERTS_TOPIC_ARN &&
+        previousLevel !== null &&
+        conversion.level !== null &&
+        conversion.level > previousLevel) {
+      try {
+        const alert = await sendAlert(
+          { ...school, ...updateData },
+          previousLevel,
+          conversion.level,
+          publish ? { publish } : {}
+        );
+        await storeImpl.putAlert({
+          school_id: school.school_id,
+          timestamp: now.toISOString(),
+          from_level: previousLevel,
+          to_level: conversion.level,
+          status: alert.sns_status,
+          is_demo: false,
+        });
+      } catch (error) {
+        console.error(`Failed to publish alert for ${school.school_id}:`, error);
+        await storeImpl.putAlert({
+          school_id: school.school_id,
+          timestamp: now.toISOString(),
+          from_level: previousLevel,
+          to_level: conversion.level,
+          status: 'failed',
+          is_demo: false,
+        });
+      }
+    }
   }
 
   return { stationId, success: true, schoolsUpdated: stationSchools.length, level: conversion.level };
